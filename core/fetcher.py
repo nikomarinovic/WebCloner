@@ -7,8 +7,8 @@ DynamicFetcher — Playwright headless Chromium, good for JS SPAs
 Both return (html_string, final_url_after_redirects).
 """
 
-import time
-import certifi
+from requests.exceptions import RequestException
+
 from core.session import make_session, UA
 from utils.logger import setup_logger
 
@@ -30,7 +30,7 @@ class StaticFetcher:
             resp.encoding = resp.apparent_encoding or "utf-8"
             log.info(f"  HTTP {resp.status_code}  ({len(resp.text):,} chars)")
             return resp.text, resp.url
-        except Exception as e:
+        except RequestException as e:
             log.error(f"  Fetch failed: {e}")
             return None, url
 
@@ -46,24 +46,42 @@ class DynamicFetcher:
 
     def fetch(self, url: str):
         try:
-            from playwright.sync_api import sync_playwright
+            from playwright.sync_api import (  # pyright: ignore[reportMissingImports]
+                TimeoutError as PlaywrightTimeoutError,
+                sync_playwright,
+            )
         except ImportError:
             log.error("Playwright missing. Run: pip install playwright && playwright install chromium")
             return None, url
 
         log.info(f"  Playwright → {url}")
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True)
-            ctx     = browser.new_context(user_agent=UA, viewport={"width": 1440, "height": 900})
-            page    = ctx.new_page()
-            try:
-                page.goto(url, timeout=self.timeout, wait_until="networkidle")
-                time.sleep(1.5)
-                html = page.content()
-                log.info(f"  Rendered {len(html):,} chars")
-                return html, page.url
-            except Exception as e:
-                log.error(f"  Playwright error: {e}")
-                return None, url
-            finally:
-                browser.close()
+        try:
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(headless=True)
+                try:
+                    ctx = browser.new_context(
+                        user_agent=UA,
+                        viewport={"width": 1440, "height": 900},
+                    )
+                    page = ctx.new_page()
+                    page.goto(
+                        url,
+                        timeout=self.timeout,
+                        wait_until="domcontentloaded",
+                    )
+                    try:
+                        page.wait_for_load_state(
+                            "networkidle",
+                            timeout=min(self.timeout, 5_000),
+                        )
+                    except PlaywrightTimeoutError:
+                        log.debug("  Network stayed active; capturing rendered DOM.")
+                    page.wait_for_timeout(750)
+                    html = page.content()
+                    log.info(f"  Rendered {len(html):,} chars")
+                    return html, page.url
+                finally:
+                    browser.close()
+        except Exception as e:
+            log.error(f"  Playwright error: {e}")
+            return None, url

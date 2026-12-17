@@ -1,15 +1,16 @@
 """
 core/asset_handler.py
 ---------------------
-Downloads publicly visible images, CSS, and JavaScript referenced
-in HTML or CSS, and returns a mapping { original_url -> local_rel_path }.
+Downloads publicly visible images into images/ and embeds fonts referenced
+in CSS, returning a mapping { original_url -> local_path_or_data_uri }.
 
-Assets are shared across all pages of a site clone (images/ for images, site root for CSS/JS).
+Image files are shared across pages to keep the output compact.
 """
 
-import re
+import base64
 import hashlib
-import posixpath
+import mimetypes
+import re
 from pathlib import Path
 from urllib.parse import urljoin, urlparse, unquote
 
@@ -18,22 +19,38 @@ from utils.logger import setup_logger
 
 log = setup_logger("assets")
 
-# Images use images/; CSS, JavaScript, and fonts stay at the site root.
+# Images are stored under images/; fonts are embedded in the stylesheet.
 _IMAGE_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif", ".bmp",
 }
-_ROOT_ASSET_EXTENSIONS = {
-    ".css", ".js", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+_FONT_EXTENSIONS = {
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
 }
 
 _MAX_BYTES = 10 * 1024 * 1024   # 10 MB per asset cap
 
 
+def _rel_tokens(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return value.lower().split()
+    return [str(part).lower() for part in value if part]
+
+
+def _rel_has_any(value, *candidates):
+    tokens = _rel_tokens(value)
+    return any(
+        any(candidate == token or candidate in token for token in tokens)
+        for candidate in candidates
+    )
+
+
 class AssetHandler:
     """
-    Downloads and tracks all public assets for a site clone.
+    Fetches and tracks image and font assets for a site clone.
     A single instance should be reused across all pages of the same site
-    so assets are only downloaded once.
+    so each asset is only fetched once.
 
     Parameters
     ----------
@@ -48,7 +65,7 @@ class AssetHandler:
         self.base_url   = base_url
         self._session   = make_session()
         # Global maps shared across all pages
-        self.asset_map:  dict[str, str] = {}   # original_url → local_rel_path
+        self.asset_map:  dict[str, str] = {}   # original_url → local path or data URI
         self._downloaded: set[str]      = set()
 
     # ── public ──────────────────────────────────────────────────────────────
@@ -62,34 +79,22 @@ class AssetHandler:
         soup = BeautifulSoup(html, "html.parser")
         urls = set()
 
-        # <img src> / <img srcset>
-        for tag in soup.find_all("img"):
-            if tag.get("src"):
-                urls.add(urljoin(page_url, tag["src"]))
-            for part in (tag.get("srcset") or "").split(","):
-                parts = part.strip().split()
-                if parts:
-                    urls.add(urljoin(page_url, parts[0]))
+        # Images, including responsive and common lazy-loading attributes.
+        for tag in soup.find_all(("img", "source")):
+            for attr in ("src", "data-src", "data-lazy-src", "data-original"):
+                if tag.get(attr):
+                    urls.add(urljoin(page_url, tag[attr]))
+            for attr in ("srcset", "data-srcset", "data-lazy-srcset"):
+                for part in (tag.get(attr) or "").split(","):
+                    candidate = part.strip().split()
+                    if candidate:
+                        urls.add(urljoin(page_url, candidate[0]))
 
-        # <link>: stylesheets, icons, preload
+        # Icons are retained; stylesheets and their assets are processed separately.
         for tag in soup.find_all("link"):
             href = tag.get("href", "")
-            rel  = " ".join(tag.get("rel", []))
-            if href and any(r in rel for r in ("stylesheet", "icon", "preload", "font")):
+            if href and _rel_has_any(tag.get("rel"), "icon", "apple-touch", "mask-icon"):
                 urls.add(urljoin(page_url, href))
-
-        # <script src>
-        for tag in soup.find_all("script", src=True):
-            urls.add(urljoin(page_url, tag["src"]))
-
-        # <source src> / <source srcset>
-        for tag in soup.find_all("source"):
-            if tag.get("src"):
-                urls.add(urljoin(page_url, tag["src"]))
-            for part in (tag.get("srcset") or "").split(","):
-                parts = part.strip().split()
-                if parts:
-                    urls.add(urljoin(page_url, parts[0]))
 
         # Inline style url()
         for tag in soup.find_all(style=True):
@@ -98,6 +103,11 @@ class AssetHandler:
                 if not raw.startswith("data:"):
                     urls.add(urljoin(page_url, raw))
 
+        for tag in soup.find_all("video"):
+            raw = tag.get("poster") or tag.get("data-poster")
+            if raw:
+                urls.add(urljoin(page_url, raw))
+
         valid = [u for u in urls if u.startswith(("http://", "https://"))]
         for u in valid:
             self.download(u)
@@ -105,8 +115,8 @@ class AssetHandler:
 
     def download(self, url: str) -> str | None:
         """
-        Download a single asset (once).
-        Returns local path relative to the site output root, or None on failure.
+        Download an image to images/ or embed a font as a data URI.
+        Returns its local path or data URI, or None on failure.
         """
         if url in self._downloaded:
             return self.asset_map.get(url)
@@ -114,45 +124,36 @@ class AssetHandler:
 
         parsed  = urlparse(url)
         ext     = Path(unquote(parsed.path)).suffix.lower()
-        if ext not in _IMAGE_EXTENSIONS | _ROOT_ASSET_EXTENSIONS:
-            log.debug(f"  Skipping unsupported asset type: {url}")
-            return None
-        folder = (
-            self.assets_dir / "images"
-            if ext in _IMAGE_EXTENSIONS else self.assets_dir
-        )
-        folder.mkdir(parents=True, exist_ok=True)
-
-        filename = self._safe_name(url, ext)
-        dest     = folder / filename
-
-        if dest.exists():
-            rel = self._rel(dest)
-            self.asset_map[url] = rel
-            return rel
-
         try:
             resp    = self._session.get(url, timeout=self.timeout, stream=True)
             resp.raise_for_status()
-            content = b""
+            content = bytearray()
             for chunk in resp.iter_content(8192):
-                content += chunk
+                content.extend(chunk)
                 if len(content) > _MAX_BYTES:
                     log.warning(f"  Skipping oversized: {url}")
                     return None
-            dest.write_bytes(content)
-            rel = self._rel(dest)
-            self.asset_map[url] = rel
-            log.debug(f"  ✓ {rel}  ({len(content):,} B)")
-            return rel
+            mime_type = resp.headers.get("Content-Type", "").split(";", 1)[0].strip()
+            if not mime_type or mime_type == "application/octet-stream":
+                mime_type = mimetypes.guess_type(parsed.path)[0] or "application/octet-stream"
+            if ext in _IMAGE_EXTENSIONS or mime_type.startswith("image/"):
+                image_path = self._write_image(url, ext, mime_type, bytes(content))
+                self.asset_map[url] = image_path
+                log.debug(f"  Saved {image_path}  ({len(content):,} B)")
+                return image_path
+            if ext in _FONT_EXTENSIONS:
+                data_uri = f"data:{mime_type};base64,{base64.b64encode(content).decode('ascii')}"
+                self.asset_map[url] = data_uri
+                log.debug(f"  Embedded font {url}  ({len(content):,} B)")
+                return data_uri
+            log.debug(f"  Skipping unsupported asset type: {url}")
+            return None
         except Exception as e:
             log.warning(f"  ✗ {url}: {e}")
             return None
 
-    def rewrite_css_urls(
-        self, css_text: str, css_base_url: str, output_dir: str = "."
-    ) -> str:
-        """Download assets inside CSS url() and rewrite to local paths."""
+    def rewrite_css_urls(self, css_text: str, css_base_url: str) -> str:
+        """Rewrite CSS assets to local image paths or embedded font data."""
         def _rep(m):
             raw = m.group(1).strip("'\"")
             if raw.startswith("data:"):
@@ -160,22 +161,25 @@ class AssetHandler:
             local = self.download(urljoin(css_base_url, raw))
             if not local:
                 return m.group(0)
-            relative = posixpath.relpath(local, output_dir)
-            return f"url('{relative}')"
+            return f"url('{local}')"
         return re.sub(r'url\(\s*([^)]+)\s*\)', _rep, css_text)
 
-    # ── helpers ─────────────────────────────────────────────────────────────
+    def _write_image(
+        self, url: str, ext: str, mime_type: str, content: bytes
+    ) -> str:
+        if ext not in _IMAGE_EXTENSIONS and mime_type:
+            ext = mimetypes.guess_extension(mime_type) or ".img"
+            if ext == ".jpe":
+                ext = ".jpg"
 
-    def _safe_name(self, url: str, ext: str) -> str:
-        base = Path(unquote(urlparse(url).path)).name
-        base = re.sub(r'[?#].*', '', base)
-        base = re.sub(r'[^\w.\-]', '_', base)[:80]
-        if not base or base == ext:
-            base = hashlib.md5(url.encode()).hexdigest()[:12] + ext
-        elif not base.lower().endswith(ext):
-            base += ext
-        return f"{hashlib.md5(url.encode()).hexdigest()[:8]}_{base}"
+        name = Path(unquote(urlparse(url).path)).name
+        name = re.sub(r"[^\w.\-]", "_", name)[:80]
+        if not name or Path(name).suffix.lower() not in _IMAGE_EXTENSIONS:
+            name = f"image{ext}"
+        filename = f"{hashlib.sha256(url.encode()).hexdigest()[:10]}_{name}"
 
-    def _rel(self, abs_path: Path) -> str:
-        """Path relative to the generated site root."""
-        return str(abs_path.relative_to(self.assets_dir)).replace("\\", "/")
+        image_dir = self.assets_dir / "images"
+        image_dir.mkdir(parents=True, exist_ok=True)
+        destination = image_dir / filename
+        destination.write_bytes(content)
+        return f"images/{filename}"

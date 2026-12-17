@@ -7,10 +7,11 @@ a local static snapshot for educational purposes.
 """
 
 import argparse
+import math
 import os
 import sys
 import re
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urldefrag
 
 from core.cloner import SiteCloner
 from utils.logger import setup_logger
@@ -179,20 +180,20 @@ def build_parser():
                         help="Max pages to crawl (0 = unlimited)")
 
     parser.add_argument("--delay",
-                        type=float,
+                        type=_nonnegative_float,
                         default=0.5,
                         metavar="SEC",
-                        help="Delay between requests")
+                        help="Delay between requests (0 disables the delay)")
 
     parser.add_argument("--dynamic", "-d",
                         action="store_true",
                         help="Use Playwright for JS-rendered sites")
 
     parser.add_argument("--timeout", "-t",
-                        type=int,
+                        type=_positive_int,
                         default=15,
                         metavar="SEC",
-                        help="Request timeout")
+                        help="Positive per-request timeout in seconds")
 
     parser.add_argument("--inline",
                         action="store_true",
@@ -208,6 +209,23 @@ def _nonnegative_int(value: str) -> int:
         raise argparse.ArgumentTypeError("must be a whole number") from exc
     if number < 0:
         raise argparse.ArgumentTypeError("must be 0 (unlimited) or greater")
+    return number
+
+
+def _positive_int(value: str) -> int:
+    number = _nonnegative_int(value)
+    if number == 0:
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return number
+
+
+def _nonnegative_float(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("must be a finite number greater than or equal to 0")
     return number
 
 
@@ -277,7 +295,8 @@ def main():
     if ok:
         domain = re.sub(r"^www\.", "", urlparse(args.url).netloc)
         site_dir = os.path.join(os.path.abspath(args.output), domain)
-        local_page = cloner.url_to_local.get(args.url, "index.html")
+        start_url, _ = urldefrag(args.url)
+        local_page = cloner.url_to_local.get(start_url, "index.html")
         index_file = os.path.join(site_dir, local_page)
 
         print()

@@ -1,17 +1,15 @@
 """
 core/css_extractor.py
 ---------------------
-Fetches all external stylesheets linked from a page,
-resolves @import chains, and caches them locally.
+Fetches external stylesheets, resolves @import chains, and caches them in memory.
 Returns:
-    stylesheet_map : { original_href -> "xxx.css" }
+    stylesheet_map : { original_href -> "styles.css" }
     combined_css   : all CSS text joined (used for --inline mode)
 """
 
 import re
-import hashlib
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 from core.session import make_session
@@ -32,8 +30,7 @@ class CSSExtractor:
         self.css_dir  = css_dir
         self.timeout  = timeout
         self._session = make_session()
-        self._fetched: dict[str, tuple[str, str]] = {}  # url → (text, local_path)
-        css_dir.mkdir(parents=True, exist_ok=True)
+        self._fetched: dict[str, tuple[str | None, str]] = {}  # url → (text, combined stylesheet)
 
     # ── public ──────────────────────────────────────────────────────────────
 
@@ -86,9 +83,20 @@ class CSSExtractor:
             return None, ""
 
         text  = self._resolve_imports(text, url, depth + 1)
-        local = self._write(url, text)
+        text  = self._resolve_urls(text, url)
+        local = "styles.css"
         self._fetched[url] = (text, local)
         return text, local
+
+    def _resolve_urls(self, css: str, base: str) -> str:
+        """Make relative asset URLs absolute before stylesheets are combined."""
+        def _rep(match):
+            raw = match.group(1).strip().strip("'\"")
+            if not raw or raw.startswith(("data:", "#")):
+                return match.group(0)
+            return f"url('{urljoin(base, raw)}')"
+
+        return re.sub(r"url\(\s*([^)]+)\s*\)", _rep, css)
 
     def _resolve_imports(self, css: str, base: str, depth: int) -> str:
         def _rep(m):
@@ -101,13 +109,3 @@ class CSSExtractor:
             r'@import\s+(?:url\(\s*([^)]+)\s*\)|["\']([^"\']+)["\'])\s*;?',
             _rep, css
         )
-
-    def _write(self, url: str, text: str) -> str:
-        name = urlparse(url).path.split("/")[-1] or "style"
-        name = re.sub(r'[^\w.\-]', '_', name)
-        if not name.endswith(".css"):
-            name += ".css"
-        h    = hashlib.md5(url.encode()).hexdigest()[:6]
-        dest = self.css_dir / f"{h}_{name}"
-        dest.write_text(text, encoding="utf-8")
-        return f"{h}_{name}"

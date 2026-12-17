@@ -9,21 +9,19 @@ Output structure per site:
         ├── index.html
         ├── about.html
         ├── styles.css
-        ├── app.js
-        └── images/
 
 Pipeline per page
 -----------------
 1. Crawl all internal pages (breadth-first)
-2. For each page: extract CSS, download assets, rewrite HTML
-3. Write every page as a flat HTML file
-4. Write HTML, CSS, and JavaScript into the site folder, images into images/
+2. For each page: extract CSS, save images, embed fonts, rewrite HTML
+3. Write each page as a flat HTML file and combine stylesheets into styles.css
 """
 
 import re
+import hashlib
 import time
 from pathlib import Path
-from urllib.parse import urlparse, urljoin, urldefrag
+from urllib.parse import urlparse
 
 from core.crawler       import Crawler
 from core.asset_handler import AssetHandler
@@ -34,7 +32,7 @@ from utils.logger       import setup_logger
 log = setup_logger("cloner")
 
 
-def _url_to_path(url: str, site_origin: str) -> str:
+def _url_to_path(url: str) -> str:
     """
     Convert a page URL to a flat HTML file path inside the site folder.
 
@@ -46,12 +44,16 @@ def _url_to_path(url: str, site_origin: str) -> str:
     path   = parsed.path.rstrip("/") or "/"
 
     if path == "/":
-        return "index.html"
+        name = "index"
+    else:
+        parts = [p for p in path.split("/") if p]
+        parts = [re.sub(r'[^\w.\-]', '_', p) for p in parts]
+        parts[-1] = Path(parts[-1]).stem
+        name = "_".join(part for part in parts if part) or "page"
 
-    parts = [p for p in path.split("/") if p]
-    parts = [re.sub(r'[^\w.\-]', '_', p) for p in parts]
-    parts[-1] = Path(parts[-1]).stem
-    name = "_".join(part for part in parts if part) or "page"
+    if parsed.query:
+        query_hash = hashlib.sha256(parsed.query.encode("utf-8")).hexdigest()[:10]
+        name = f"{name}_{query_hash}"
     return f"{name}.html"
 
 
@@ -99,8 +101,6 @@ class SiteCloner:
 
         # Create dirs
         self.site_dir.mkdir(parents=True, exist_ok=True)
-        (self.site_dir / "images").mkdir(exist_ok=True)
-
         # Shared helpers (reused across all pages)
         self.assets   = AssetHandler(self.site_dir, timeout=timeout, base_url=self.site_origin)
         self.css_ext  = CSSExtractor(self.css_dir, timeout=timeout)
@@ -131,7 +131,7 @@ class SiteCloner:
 
         pages = []   # list of (original_url, html, final_url)
         for orig_url, html, final_url in crawler.crawl():
-            local_path = _url_to_path(final_url, self.site_origin)
+            local_path = "index.html" if not pages else _url_to_path(final_url)
             used_paths = {path.casefold() for path in self.url_to_local.values()}
             if local_path.casefold() in used_paths:
                 path = Path(local_path)
@@ -143,14 +143,19 @@ class SiteCloner:
             self.url_to_local[final_url] = local_path
             pages.append((orig_url, html, final_url, local_path))
 
+        for alias, canonical_url in crawler.url_aliases.items():
+            local_path = self.url_to_local.get(canonical_url)
+            if local_path:
+                self.url_to_local[alias] = local_path
+
         log.info(f"  Crawled {len(pages)} pages")
         print()
         if not pages:
             log.error("No pages were fetched; check the URL, connection, or renderer setup.")
             return False
 
-        # ── Pass 2: Extract CSS + download assets for all pages ───────────
-        log.info("── Pass 2  Extracting CSS & downloading assets...")
+        # ── Pass 2: Extract CSS + embed assets for all pages ──────────────
+        log.info("── Pass 2  Extracting CSS & embedding assets...")
         page_css: dict[str, tuple[dict, str]] = {}   # local_path → (sheet_map, combined)
 
         for orig_url, html, final_url, local_path in pages:
@@ -159,9 +164,7 @@ class SiteCloner:
             # CSS
             sheet_map, combined = self.css_ext.extract_from_html(html, final_url)
             if combined and self.assets:
-                combined = self.assets.rewrite_css_urls(
-                    combined, final_url, output_dir="."
-                )
+                combined = self.assets.rewrite_css_urls(combined, final_url)
             page_css[local_path] = (sheet_map, combined)
 
             # Assets
@@ -192,25 +195,16 @@ class SiteCloner:
             )
             final_html = builder.build()
 
-            # Keep every HTML page alongside CSS and JavaScript files.
             dest = self.site_dir / local_path
-
-            # Inject link to combined styles.css (unless inlining)
-            if not self.inline_css and "styles.css" not in final_html:
-                final_html = final_html.replace(
-                    "</head>",
-                    '<link rel="stylesheet" href="styles.css">\n</head>',
-                    1
-                )
-
             dest.write_text(final_html, encoding="utf-8")
             log.info(f"  ✓ {local_path}")
             self._stats["pages"] += 1
 
         # ── Write combined stylesheet ────────────────────────────────────
-        all_css = "\n\n".join(set(all_css_chunks))  # deduplicate identical chunks
-        (self.site_dir / "styles.css").write_text(all_css, encoding="utf-8")
-        log.info(f"  ✓ styles.css  ({len(all_css):,} chars)")
+        all_css = "\n\n".join(dict.fromkeys(all_css_chunks))
+        if not self.inline_css:
+            (self.site_dir / "styles.css").write_text(all_css, encoding="utf-8")
+            log.info(f"  ✓ styles.css  ({len(all_css):,} chars)")
 
         elapsed = time.time() - t0
         log.info(f"\n  Pages  : {self._stats['pages']}")
