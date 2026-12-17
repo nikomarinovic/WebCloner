@@ -1,2 +1,5 @@
 webcloner-social-preview.png
 __pycache__/
+.vscode/
+.venv/
+venv/
