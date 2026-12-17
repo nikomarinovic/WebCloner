@@ -16,7 +16,6 @@ from collections import deque
 from urllib.parse import urljoin, urlparse, urldefrag
 
 from bs4 import BeautifulSoup
-from core.session import make_session, UA
 from utils.logger import setup_logger
 
 log = setup_logger("crawler")
@@ -59,11 +58,11 @@ class Crawler:
         self.timeout        = timeout
 
         parsed           = urlparse(start_url)
-        self.domain      = parsed.netloc          # e.g. "www.example.com"
+        self._site_key   = self._host_key(parsed)
+        self.domain      = parsed.netloc
         self.scheme      = parsed.scheme
         self.base_origin = f"{parsed.scheme}://{parsed.netloc}"
-
-        self._session    = make_session()
+        self.url_aliases: dict[str, str] = {}
 
         # Choose fetcher
         if use_playwright:
@@ -82,16 +81,20 @@ class Crawler:
         """
         queue   = deque([self.start_url])
         visited = set()
+        scheduled = {self._crawl_key(self.start_url): self.start_url}
         count   = 0
+        attempts = 0
 
         while queue:
             url = queue.popleft()
 
             # Normalise (strip fragment)
             url, _ = urldefrag(url)
-            if url in visited:
+            key = self._crawl_key(url)
+            if key in visited:
                 continue
-            visited.add(url)
+            visited.add(key)
+            self.url_aliases.setdefault(url, url)
 
             # Respect max_pages cap
             if self.max_pages and count >= self.max_pages:
@@ -99,13 +102,24 @@ class Crawler:
                 break
 
             # Fetch the page
-            log.info(f"[{count+1}] Crawling: {url}")
+            attempts += 1
+            log.info(f"[{attempts}] Crawling: {url}")
             html, final_url = self._fetcher.fetch(url)
 
             if not html:
                 log.warning(f"  Skipped (fetch failed): {url}")
                 continue
 
+            final_url, _ = urldefrag(final_url)
+            final_key = self._crawl_key(final_url)
+            representative = scheduled.get(final_key)
+            if final_key != key and representative is not None and representative != url:
+                self.url_aliases[url] = representative
+                self.url_aliases[final_url] = representative
+                continue
+            visited.add(final_key)
+            scheduled.setdefault(final_key, url)
+            self.url_aliases[final_url] = url
             count += 1
             yield url, html, final_url
 
@@ -114,9 +128,15 @@ class Crawler:
             added = 0
             for link in new_links:
                 norm, _ = urldefrag(link)
-                if norm not in visited and norm not in queue:
-                    queue.append(norm)
-                    added += 1
+                link_key = self._crawl_key(norm)
+                representative = scheduled.get(link_key)
+                if representative is not None:
+                    self.url_aliases[norm] = representative
+                    continue
+                scheduled[link_key] = norm
+                self.url_aliases[norm] = norm
+                queue.append(norm)
+                added += 1
             if added:
                 log.info(f"  Found {added} new internal links (queue={len(queue)})")
 
@@ -147,7 +167,7 @@ class Crawler:
             # Only follow same-domain http(s) links
             if parsed.scheme not in ("http", "https"):
                 continue
-            if parsed.netloc != self.domain:
+            if self._host_key(parsed) != self._site_key:
                 continue
 
             # Skip binary/asset extensions
@@ -157,3 +177,26 @@ class Crawler:
             links.append(abs_url)
 
         return links
+
+    @staticmethod
+    def _host_key(parsed) -> tuple[str, int | None] | None:
+        """Treat www aliases and default HTTP(S) ports as the same site."""
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        if hostname.startswith("www."):
+            hostname = hostname[4:]
+        if not hostname:
+            return None
+        try:
+            port = parsed.port
+        except ValueError:
+            return None
+        if port in (80, 443):
+            port = None
+        return hostname, port
+
+    @classmethod
+    def _crawl_key(cls, url: str) -> tuple[str, int | None, str, str]:
+        """Deduplicate host aliases without collapsing distinct query pages."""
+        parsed = urlparse(url)
+        host_key = cls._host_key(parsed) or ("", None)
+        return (*host_key, parsed.path or "/", parsed.query)

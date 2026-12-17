@@ -5,7 +5,7 @@
 </h1>
 
 <p align="center">
-  Clone entire public websites into fully browsable offline static copies — including all pages, assets, and navigation.
+  Clone selected pages from public websites into compact offline static snapshots.
 </p>
 
 ---
@@ -15,12 +15,28 @@
 **WebCloner is a full‑site replication tool designed for educational analysis and offline browsing:**
 
 - Crawls **all internal pages** automatically  
-- Downloads HTML, CSS, images, and JavaScript
+- Saves the selected HTML pages and combines their CSS into one stylesheet
+- Saves images in a shared `images/` folder and embeds fonts in the stylesheet
 - Rebuilds complete website structure locally  
 - Rewrites navigation for fully offline browsing  
-- Supports dynamic JavaScript websites (React / Vue / Angular)
+- Can capture JavaScript-rendered pages with Playwright
 
 **`A complete static mirror of any publicly accessible website.`**
+
+---
+
+## Quick Start
+
+After installing the requirements below, open a terminal in the project folder
+and run:
+
+```bash
+python3 main.py
+```
+
+The guided setup asks for a website URL and lets you choose the page limit,
+JavaScript rendering, and output folder. You do not need to pass command-line
+options for a standard run.
 
 ---
 
@@ -30,12 +46,17 @@ Getting started with WebCloner is fast:
 
 1. **Crawl Website** — Discovers and queues all internal pages  
 2. **Fetch Content** — Downloads HTML using requests or Playwright  
-3. **Extract Resources** — Collects CSS, images, and scripts
-4. **Rewrite Links** — Converts all navigation to local paths  
-5. **Generate Snapshot** — Builds a browsable offline website
+3. **Extract Resources** — Combines CSS, saves images, and embeds fonts
+4. **Rewrite Links** — Converts crawled navigation to local paths
+5. **Generate Snapshot** — Writes one HTML file per selected page and a shared stylesheet
 
 > [!TIP]
 > Use `--max-pages` when testing large websites to avoid long crawls.
+
+The crawler treats `www` and non-`www` hosts as aliases, avoids fetching the
+same page twice through those aliases, and stores pages with different query
+strings separately. Dynamic mode can capture a rendered DOM even if a site
+keeps background network requests open.
 
 ---
 
@@ -81,17 +102,12 @@ playwright install chromium
 
 ## Usage
 
-### Easiest: guided terminal mode
+### Guided terminal mode
 
-Start WebCloner without a URL and follow the prompts:
-
-```bash
-python3 main.py
-```
-
-Enter a website URL (a page URL is okay), then choose to clone that page only,
-the whole site, or a limited number of pages. Most users can answer `n` to
-JavaScript rendering. The generated site is saved under `./output` by default.
+Run `python3 main.py` without a URL to start the guided setup. Enter a website
+URL (a page URL is okay), then choose to clone that page only, the whole site,
+or a limited number of pages. Most users can answer `n` to JavaScript rendering.
+The generated site is saved under `./output` by default.
 
 ### Clone entire site
 
@@ -122,24 +138,39 @@ python main.py https://example.com --output ./clone
 ```text
 output/
 └── example.com/
-    ├── index.html                # Homepage
-    ├── about.html                # /about/
-    ├── blog_post-1.html          # /blog/post-1/
-    ├── styles.css
-    ├── downloaded CSS, JavaScript, and font files
-    └── images/                   # Downloaded images
+    ├── index.html              # Starting page
+    ├── about.html              # Additional page, if selected
+    ├── styles.css              # Combined styles; fonts embedded
+    └── images/                 # Images used by the pages and stylesheet
+```
+
+### View the generated site
+
+HTML is opened in a web browser; it is not run as Python code. In VS Code,
+right-click `output/example.com/index.html` and choose **Open with Live Server**
+(install the Live Server extension if that option is missing). On macOS, you can
+also open it from the terminal with:
+
+```bash
+open output/example.com/index.html
 ```
 
 Clones are static snapshots. Cookies, sign-in, forms, and other features that
 depend on the original site's server are not carried over or expected to work.
+Images are saved in `images/` and fonts are embedded in the CSS. JavaScript files
+are not copied; use `--dynamic` to save the page after its client-side content has rendered.
+Some sites may still be incomplete when they require sign-in, block automated
+requests, load content only after scrolling or user interaction, or rely on
+server APIs. Dynamic rendering captures the visible page but does not bypass
+access controls or recreate backend functionality.
 
 ---
 
 ## Features
 -	Full Site Crawling — Automatically discovers all internal pages
--	Structured Output — Each website stored in its own organised folder
+-	Compact Output — One HTML file per selected page and one shared stylesheet
 -	Offline Navigation — Links rewritten for local browsing
--	Asset Deduplication — Images downloaded only once
+-	Organised Assets — Images share an images/ folder; fonts are embedded
 -	Dynamic Rendering — Playwright support for modern JS apps
 
 ---
@@ -157,7 +188,7 @@ depend on the original site's server are not carried over or expected to work.
 WebCloner downloads only publicly accessible content and does not bypass authentication, paywalls, or private systems.
 
 > [!NOTE]
-> Forms are disabled, authentication endpoints removed, and tracking scripts stripped automatically.
+> Forms are disabled, authentication endpoints removed, and JavaScript is omitted from the static snapshot.
 
 > [!CAUTION]
 > This project is provided strictly for educational purposes.
